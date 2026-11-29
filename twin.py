@@ -215,6 +215,59 @@ def advise(current, following):
     return 'Review setback', 'The room is empty and the timetable is clear for the next hour.'
 
 
+def run_scenario(current, future, *, setpoint, occupancy, ac_power, automatic):
+    """Compare a what-if run and the fixed schedule under the same inputs."""
+    room = next(Room(*values) for values in ROOMS if values[0] == current.room_id)
+    if not 18 <= setpoint <= 28 or not 0 <= occupancy <= room.capacity:
+        raise ValueError('Setpoint or occupancy is outside the simulation range.')
+
+    interval = pd.Timedelta(minutes=15)
+    expected = pd.date_range(current.timestamp + interval, periods=4, freq=interval)
+    weather = future.set_index('timestamp').reindex(expected)
+    if pd.isna(current.temperature_c) or weather.outdoor_c.isna().any():
+        raise ValueError('A complete next hour of simulated weather is required.')
+
+    bookings = future.set_index('timestamp').booked
+    reference_temp = scenario_temp = float(current.temperature_c)
+    results = []
+    for timestamp, row in weather.iterrows():
+        hour = timestamp.hour + timestamp.minute / 60
+        solar = max(0.0, np.sin(np.pi * (hour - 6) / 12)) * room.solar_peak
+        fixed_enabled = timestamp.dayofweek not in (4, 5) and 7.5 <= hour < 18
+        reference_temp, reference_kw = power_step(
+            reference_temp, row.outdoor_c, solar, occupancy, room, 24.0, fixed_enabled,
+        )
+
+        if not ac_power:
+            enabled, decision = False, 'AC off by user'
+        elif not automatic:
+            enabled, decision = True, 'Manual cooling enabled'
+        else:
+            upcoming = bookings.reindex(pd.date_range(timestamp + interval, periods=4, freq=interval))
+            conditions = pd.Series({'booked': row.booked, 'occupancy_persons': occupancy,
+                                    'temperature_c': scenario_temp})
+            decision, _ = advise(conditions, pd.DataFrame({'booked': upcoming}))
+            enabled = decision != 'Review setback'
+            if decision == 'Hold for review':
+                decision = 'Keep cooling enabled · timetable incomplete'
+
+        scenario_temp, scenario_kw = power_step(
+            scenario_temp, row.outdoor_c, solar, occupancy, room, setpoint, enabled,
+        )
+        results.append({
+            'timestamp': timestamp,
+            'reference_temp_c': reference_temp,
+            'scenario_temp_c': scenario_temp,
+            'reference_kw': reference_kw,
+            'scenario_kw': scenario_kw,
+            'reference_kwh': reference_kw * DT,
+            'scenario_kwh': scenario_kw * DT,
+            'cooling_enabled': enabled,
+            'decision': decision,
+        })
+    return pd.DataFrame(results)
+
+
 def compare_day(frame):
     occupied = frame.occupancy_persons > 0
     hits = []

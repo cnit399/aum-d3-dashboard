@@ -4,7 +4,8 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from twin import BAND, END, START, TEST, TZ, EnergyForecast, RoomRepository, advise, compare_day, comfort_status
+from twin import (BAND, END, START, TEST, TZ, EnergyForecast, RoomRepository,
+                  advise, compare_day, comfort_status, run_scenario)
 
 st.set_page_config(page_title='AUM Campus Energy Twin', layout='wide')
 
@@ -93,7 +94,9 @@ def detail(current, day, cursor, room_id):
     d.metric('Cooling power', amount(current.power_kw, '.2f', ' kW'))
     st.caption(f'{comfort_status(current.temperature_c, current.occupancy_persons)} · '
                f'{"Booked" if current.booked == 1 else "No booking" if current.booked == 0 else "Booking unknown"}')
-    st.button('View recommendations', on_click=go_to, args=('Recommendations',), type='primary')
+    a, b, _ = st.columns([1, 1, 2])
+    a.button('View recommendations', on_click=go_to, args=('Recommendations',), type='primary')
+    b.button('Open room simulation', on_click=go_to, args=('Room simulation',))
     energy, comfort, occupancy = st.tabs(['Energy', 'Temperature and humidity', 'Occupancy'])
     with energy:
         chart(day, [('energy_kwh', 'Fixed schedule', BLUE, 'solid', 'linear'),
@@ -162,6 +165,68 @@ def recommendations(current, day, cursor, room_id):
                    'Forecast errors describe simulated energy only.')
 
 
+def room_simulation(current, cursor, room_id):
+    st.subheader(f'Room simulation · {current["name"]}')
+    st.caption('What-if simulation for the next hour · The room history stays fixed.')
+    capacity = int(current.capacity)
+    default_count = int(current.occupancy_persons) if pd.notna(current.occupancy_persons) else 0
+    context = f'{room_id}_{cursor.isoformat()}'
+    with st.container(border=True):
+        left, right = st.columns(2)
+        setpoint = left.slider('Temperature setpoint (°C)', min_value=18.0, max_value=28.0,
+                               value=24.0, step=0.5, key='setpoint_' + context)
+        occupancy = left.slider('Manual occupancy (people)', min_value=0, max_value=capacity,
+                                value=default_count, key='headcount_' + context)
+        ac_power = right.toggle('Simulated AC power', value=True, key='ac_' + context)
+        automatic = right.toggle('Automatic control', value=True, key='auto_' + context)
+        right.caption('Automatic control uses occupancy and bookings. Turning AC power off overrides it.')
+
+    interval = pd.Timedelta(minutes=15)
+    future = records(cursor + interval, cursor + 9 * interval, room_id)
+    try:
+        steps = run_scenario(current, future, setpoint=setpoint, occupancy=occupancy,
+                             ac_power=ac_power, automatic=automatic)
+    except ValueError as error:
+        st.info(str(error))
+        return
+
+    first, last = steps.iloc[0], steps.iloc[-1]
+    a, b, c, d = st.columns(4)
+    a.metric('Temperature after one hour', amount(last.scenario_temp_c, '.1f', ' °C'),
+             help=f'Starts at {current.temperature_c:.1f} °C.')
+    b.metric('Cooling power · first interval', amount(first.scenario_kw, '.2f', ' kW'))
+    c.metric('Scenario energy · next hour', amount(steps.scenario_kwh.sum(), '.2f', ' kWh'))
+    d.metric('Fixed schedule · next hour', amount(steps.reference_kwh.sum(), '.2f', ' kWh'))
+    st.caption('Both runs use the same starting temperature, weather and headcount. '
+               'The fixed schedule uses a 24 °C setpoint.')
+
+    initial = pd.DataFrame([{'timestamp': cursor, 'reference_temp_c': current.temperature_c,
+                             'scenario_temp_c': current.temperature_c}])
+    temperatures = pd.concat([initial, steps[initial.columns]], ignore_index=True)
+    power = steps[['timestamp', 'reference_kw', 'scenario_kw']].copy()
+    power['timestamp'] -= interval
+    power.loc[len(power)] = last[['timestamp', 'reference_kw', 'scenario_kw']]
+
+    temperature, energy = st.tabs(['Indoor temperature', 'Cooling power'])
+    with temperature:
+        chart(temperatures, [('reference_temp_c', 'Fixed schedule', BLUE, 'solid', 'linear'),
+                      ('scenario_temp_c', 'Selected controls', TEAL, 'dash', 'linear')],
+              'Indoor temperature (°C)', band=True)
+    with energy:
+        chart(power, [('reference_kw', 'Fixed schedule', BLUE, 'solid', 'hv'),
+                      ('scenario_kw', 'Selected controls', TEAL, 'dash', 'hv')],
+              'Cooling power (kW)')
+    st.markdown('**Simulated decision log**')
+    log = pd.DataFrame({
+        'Interval ending (Kuwait)': steps.timestamp.dt.strftime('%d %b %H:%M'),
+        'AC enabled': steps.cooling_enabled.map({True: 'Yes', False: 'No'}),
+        'Decision': steps.decision,
+        'Power (kW)': steps.scenario_kw.round(2),
+        'Energy (kWh)': steps.scenario_kwh.round(3),
+    })
+    st.dataframe(log, width='stretch', hide_index=True)
+
+
 def main():
     st.session_state.setdefault('screen', 'Room overview')
     st.session_state.setdefault('room', 'R01')
@@ -169,7 +234,8 @@ def main():
     st.caption('AUM · Digital twin prototype · Simulated data · Kuwait time')
     with st.sidebar:
         st.header('Explore the campus')
-        page = st.radio('Screen', ['Room overview', 'Room detail', 'Recommendations'], key='screen')
+        page = st.radio('Screen', ['Room overview', 'Room detail', 'Recommendations', 'Room simulation'],
+                        key='screen')
         room_id = st.selectbox('Room', ['R01', 'R02', 'R03'], key='room',
                                format_func={'R01': 'Room A · R01', 'R02': 'Room B · R02',
                                             'R03': 'Lab A · R03'}.get)
@@ -189,8 +255,10 @@ def main():
         overview(snapshot, day)
     elif page == 'Room detail':
         detail(snapshot.iloc[0], day, cursor, room_id)
-    else:
+    elif page == 'Recommendations':
         recommendations(snapshot.iloc[0], day, cursor, room_id)
+    else:
+        room_simulation(snapshot.iloc[0], cursor, room_id)
 
 
 if __name__ == '__main__':
