@@ -11,6 +11,7 @@ st.set_page_config(page_title='AUM Campus Energy Twin', layout='wide')
 
 TEAL, BLUE, AMBER = '#45dfbd', '#8faaff', '#ffd071'
 BASE = Path(__file__).resolve().parent
+SETPOINT_MIN, SETPOINT_MAX, SETPOINT_STEP = 18.0, 28.0, 0.5
 
 
 @st.cache_resource
@@ -56,8 +57,58 @@ def chart(frame, curves, y_label, *, band=False, cursor=None):
     st.plotly_chart(fig, width='stretch', config={'displaylogo': False})
 
 
+def scenario_settings(current):
+    key = f'scenario_{current.room_id}'
+    settings = st.session_state.get(key)
+    if settings is None or settings['timestamp'] != current.timestamp:
+        count = current.occupancy_persons
+        settings = {'timestamp': current.timestamp, 'setpoint': 24.0,
+                    'occupancy': int(count) if pd.notna(count) else 0,
+                    'ac_power': True, 'automatic': True}
+        st.session_state[key] = settings
+    return key, settings
+
+
+def update_setting(key, field, widget):
+    st.session_state[key][field] = st.session_state[widget]
+
+
+def adjust_setpoint(key, change):
+    settings = st.session_state[key]
+    settings['setpoint'] = min(SETPOINT_MAX, max(SETPOINT_MIN, settings['setpoint'] + change))
+
+
+def setpoint_buttons(room_name, key, setpoint):
+    st.caption('Temperature setpoint')
+    less, number, more = st.columns([1, 2, 1], vertical_alignment='center')
+    less.button('−', key='lower_' + key, help=f'Lower {room_name} setpoint by 0.5 °C',
+                on_click=adjust_setpoint, args=(key, -SETPOINT_STEP),
+                disabled=setpoint <= SETPOINT_MIN, width='stretch')
+    number.write(f'**{setpoint:.1f} °C**')
+    more.button('+', key='raise_' + key, help=f'Raise {room_name} setpoint by 0.5 °C',
+                on_click=adjust_setpoint, args=(key, SETPOINT_STEP),
+                disabled=setpoint >= SETPOINT_MAX, width='stretch')
+
+
+def occupancy_slider(current, key, settings):
+    widget = 'headcount_' + key
+    st.session_state[widget] = settings['occupancy']
+    st.slider('Manual occupancy (people)', min_value=0, max_value=int(current.capacity),
+              key=widget, on_change=update_setting, args=(key, 'occupancy', widget))
+
+
+def scenario_steps(current, settings):
+    interval = pd.Timedelta(minutes=15)
+    cursor = current.timestamp
+    future = records(cursor + interval, cursor + 9 * interval, current.room_id)
+    return run_scenario(current, future, setpoint=settings['setpoint'],
+                        occupancy=settings['occupancy'], ac_power=settings['ac_power'],
+                        automatic=settings['automatic'])
+
+
 def overview(snapshot, day):
     st.subheader('Room overview')
+    st.caption('Room cards simulate cooling. The campus summary shows stored readings for the selected time.')
     occupied = snapshot.occupancy_persons.sum()
     capacity = snapshot.capacity.sum()
     campus_energy = day.energy_kwh.sum()
@@ -66,18 +117,27 @@ def overview(snapshot, day):
     metrics[1].metric('Room use', f'{occupied:.0f} / {capacity:.0f}')
     metrics[2].metric('Mean indoor humidity', f'{snapshot.humidity_pct.mean():.1f}% RH')
     metrics[3].metric('Fixed-schedule energy · selected day', f'{campus_energy:.2f} kWh')
-    for panel, row in zip(st.columns(3), snapshot.itertuples(index=False)):
+    for panel, (_, row) in zip(st.columns(3), snapshot.iterrows()):
         with panel.container(border=True):
             st.caption(row.room_id)
-            st.subheader(row.name)
+            st.subheader(row['name'])
             st.metric('Indoor temperature', amount(row.temperature_c, '.1f', ' °C'))
             status = comfort_status(row.temperature_c, row.occupancy_persons)
             st.write(f'**{status}**')
-            if pd.notna(row.occupancy_persons):
-                st.progress(float(row.occupancy_persons / row.capacity),
-                            text=f'{row.occupancy_persons:.0f} / {row.capacity} people')
-            st.caption(f'{row.humidity_pct:.1f}% RH · {row.power_kw:.2f} kW cooling')
-            st.button(f'Open {row.name}', key=f'open_{row.room_id}', on_click=go_to,
+            occupancy = amount(row.occupancy_persons, '.0f', f' / {row.capacity} people')
+            st.caption(f'Stored occupancy {occupancy} · {row.humidity_pct:.1f}% RH')
+            key, settings = scenario_settings(row)
+            setpoint_buttons(row['name'], key, settings['setpoint'])
+            occupancy_slider(row, key, settings)
+            try:
+                steps = scenario_steps(row, settings)
+            except ValueError as error:
+                st.caption(str(error))
+            else:
+                st.caption(f'**Simulated next hour** · {steps.iloc[-1].scenario_temp_c:.1f} °C final '
+                           f'· {steps.scenario_kwh.sum():.2f} kWh')
+                st.caption(f'First interval · {steps.iloc[0].scenario_kw:.2f} kW')
+            st.button(f'Open {row["name"]}', key=f'open_{row.room_id}', on_click=go_to,
                       args=('Room detail', row.room_id), width='stretch')
     st.subheader('Cooling history')
     aggregate = day.groupby('timestamp', as_index=False).power_kw.sum()
@@ -165,27 +225,30 @@ def recommendations(current, day, cursor, room_id):
                    'Forecast errors describe simulated energy only.')
 
 
-def room_simulation(current, cursor, room_id):
+def room_simulation(current, cursor):
     st.subheader(f'Room simulation · {current["name"]}')
     st.caption('What-if simulation for the next hour · The room history stays fixed.')
-    capacity = int(current.capacity)
-    default_count = int(current.occupancy_persons) if pd.notna(current.occupancy_persons) else 0
-    context = f'{room_id}_{cursor.isoformat()}'
+    key, settings = scenario_settings(current)
     with st.container(border=True):
         left, right = st.columns(2)
-        setpoint = left.slider('Temperature setpoint (°C)', min_value=18.0, max_value=28.0,
-                               value=24.0, step=0.5, key='setpoint_' + context)
-        occupancy = left.slider('Manual occupancy (people)', min_value=0, max_value=capacity,
-                                value=default_count, key='headcount_' + context)
-        ac_power = right.toggle('Simulated AC power', value=True, key='ac_' + context)
-        automatic = right.toggle('Automatic control', value=True, key='auto_' + context)
-        right.caption('Automatic control uses occupancy and bookings. Turning AC power off overrides it.')
+        with left:
+            setpoint_buttons(current['name'], key, settings['setpoint'])
+            widget = 'setpoint_' + key
+            st.session_state[widget] = settings['setpoint']
+            st.slider('Temperature setpoint (°C)', min_value=SETPOINT_MIN, max_value=SETPOINT_MAX,
+                      step=SETPOINT_STEP, key=widget, on_change=update_setting,
+                      args=(key, 'setpoint', widget))
+            occupancy_slider(current, key, settings)
+        with right:
+            for label, field in [('Simulated AC power', 'ac_power'),
+                                 ('Automatic control', 'automatic')]:
+                widget = field + '_' + key
+                st.session_state[widget] = settings[field]
+                st.toggle(label, key=widget, on_change=update_setting, args=(key, field, widget))
+            st.caption('Automatic control uses occupancy and bookings. Turning AC power off overrides it.')
 
-    interval = pd.Timedelta(minutes=15)
-    future = records(cursor + interval, cursor + 9 * interval, room_id)
     try:
-        steps = run_scenario(current, future, setpoint=setpoint, occupancy=occupancy,
-                             ac_power=ac_power, automatic=automatic)
+        steps = scenario_steps(current, settings)
     except ValueError as error:
         st.info(str(error))
         return
@@ -204,7 +267,7 @@ def room_simulation(current, cursor, room_id):
                              'scenario_temp_c': current.temperature_c}])
     temperatures = pd.concat([initial, steps[initial.columns]], ignore_index=True)
     power = steps[['timestamp', 'reference_kw', 'scenario_kw']].copy()
-    power['timestamp'] -= interval
+    power['timestamp'] -= pd.Timedelta(minutes=15)
     power.loc[len(power)] = last[['timestamp', 'reference_kw', 'scenario_kw']]
 
     temperature, energy = st.tabs(['Indoor temperature', 'Cooling power'])
@@ -258,7 +321,7 @@ def main():
     elif page == 'Recommendations':
         recommendations(snapshot.iloc[0], day, cursor, room_id)
     else:
-        room_simulation(snapshot.iloc[0], cursor, room_id)
+        room_simulation(snapshot.iloc[0], cursor)
 
 
 if __name__ == '__main__':
