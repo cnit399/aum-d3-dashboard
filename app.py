@@ -1,0 +1,197 @@
+from pathlib import Path
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+
+from twin import BAND, END, START, TEST, TZ, EnergyForecast, RoomRepository, advise, compare_day, comfort_status
+
+st.set_page_config(page_title='AUM Campus Energy Twin', layout='wide')
+
+TEAL, BLUE, AMBER = '#45dfbd', '#8faaff', '#ffd071'
+BASE = Path(__file__).resolve().parent
+
+
+@st.cache_resource
+def forecast_model():
+    return EnergyForecast(RoomRepository(BASE / 'campus_demo.sqlite').read(START, END))
+
+
+@st.cache_data
+def records(start, end, room_id=None):
+    return RoomRepository(BASE / 'campus_demo.sqlite').read(start, end, room_id)
+
+
+def local_time(day):
+    return pd.Timestamp(day, tz=TZ)
+
+
+def go_to(page, room=None):
+    st.session_state.screen = page
+    if room:
+        st.session_state.room = room
+
+
+def amount(x, fmt='.2f', unit=''):
+    return f'{x:{fmt}}{unit}' if pd.notna(x) else 'Unavailable'
+
+
+def chart(frame, curves, y_label, *, band=False, cursor=None):
+    fig = go.Figure()
+    times = frame.timestamp.dt.tz_localize(None)
+    for col, label, color, dash, shape in curves:
+        fig.add_trace(go.Scatter(x=times, y=frame[col], name=label, mode='lines',
+                                 line={'color': color, 'width': 2.4, 'dash': dash, 'shape': shape},
+                                 connectgaps=False))
+    if band:
+        fig.add_hrect(y0=BAND[0], y1=BAND[1], line_width=0, fillcolor=TEAL, opacity=.12,
+                      annotation_text='Demo band')
+    if cursor is not None:
+        fig.add_vline(x=cursor.tz_localize(None), line_dash='dot', line_color='#acbdda')
+    fig.update_layout(height=270, margin=dict(l=12, r=15, t=10, b=12), hovermode='x unified',
+                      yaxis_title=y_label, xaxis_title='Kuwait time', legend=dict(orientation='h', y=1.14),
+                      font=dict(size=13))
+    fig.update_xaxes(tickformat='%H:%M')
+    st.plotly_chart(fig, width='stretch', config={'displaylogo': False})
+
+
+def overview(snapshot, day):
+    st.subheader('Room overview')
+    occupied = snapshot.occupancy_persons.sum()
+    capacity = snapshot.capacity.sum()
+    campus_energy = day.energy_kwh.sum()
+    metrics = st.columns(4)
+    metrics[0].metric('Cooling power', f'{snapshot.power_kw.sum():.2f} kW')
+    metrics[1].metric('Room use', f'{occupied:.0f} / {capacity:.0f}')
+    metrics[2].metric('Mean indoor humidity', f'{snapshot.humidity_pct.mean():.1f}% RH')
+    metrics[3].metric('Fixed-schedule energy · selected day', f'{campus_energy:.2f} kWh')
+    for panel, row in zip(st.columns(3), snapshot.itertuples(index=False)):
+        with panel.container(border=True):
+            st.caption(row.room_id)
+            st.subheader(row.name)
+            st.metric('Indoor temperature', amount(row.temperature_c, '.1f', ' °C'))
+            status = comfort_status(row.temperature_c, row.occupancy_persons)
+            st.write(f'**{status}**')
+            if pd.notna(row.occupancy_persons):
+                st.progress(float(row.occupancy_persons / row.capacity),
+                            text=f'{row.occupancy_persons:.0f} / {row.capacity} people')
+            st.caption(f'{row.humidity_pct:.1f}% RH · {row.power_kw:.2f} kW cooling')
+            st.button(f'Open {row.name}', key=f'open_{row.room_id}', on_click=go_to,
+                      args=('Room detail', row.room_id), width='stretch')
+    st.subheader('Cooling history')
+    aggregate = day.groupby('timestamp', as_index=False).power_kw.sum()
+    chart(aggregate, [('power_kw', 'All rooms', TEAL, 'solid', 'linear')], 'Cooling power (kW)',
+          cursor=snapshot.timestamp.iloc[0])
+
+
+def detail(current, day, cursor, room_id):
+    st.subheader(f'Room detail · {current["name"]}')
+    a, b, c, d = st.columns(4)
+    a.metric('Indoor temperature', amount(current.temperature_c, '.1f', ' °C'))
+    b.metric('Relative humidity', amount(current.humidity_pct, '.1f', '% RH'))
+    c.metric('Occupancy', amount(current.occupancy_persons, '.0f', f' / {int(current.capacity)}'))
+    d.metric('Cooling power', amount(current.power_kw, '.2f', ' kW'))
+    st.caption(f'{comfort_status(current.temperature_c, current.occupancy_persons)} · '
+               f'{"Booked" if current.booked == 1 else "No booking" if current.booked == 0 else "Booking unknown"}')
+    st.button('View recommendations', on_click=go_to, args=('Recommendations',), type='primary')
+    energy, comfort, occupancy = st.tabs(['Energy', 'Temperature and humidity', 'Occupancy'])
+    with energy:
+        chart(day, [('energy_kwh', 'Fixed schedule', BLUE, 'solid', 'linear'),
+                    ('scenario_kwh', 'Occupancy-aware', TEAL, 'dash', 'linear')],
+              'Cooling energy (kWh per 15 min)', cursor=cursor)
+        model = forecast_model()
+        result = model.at(room_id, cursor)
+        if result.empty:
+            st.info('Forecast is shown only for held-out dates with a complete next-hour window.')
+        else:
+            forecast = result.iloc[0]
+            st.metric('Next-hour cooling forecast · fixed schedule',
+                      amount(forecast.forecast, '.2f', ' kWh'))
+            st.caption(f'{model.name} · Four intervals after {cursor:%H:%M}, through {forecast.target_end:%H:%M}')
+    with comfort:
+        chart(day, [('temperature_c', 'Fixed schedule', BLUE, 'solid', 'linear'),
+                    ('scenario_temp_c', 'Occupancy-aware', TEAL, 'dash', 'linear')],
+              'Indoor temperature (°C)', band=True, cursor=cursor)
+        chart(day, [('humidity_pct', 'Fixed schedule RH', AMBER, 'solid', 'linear')],
+              'Relative humidity (%)', cursor=cursor)
+    with occupancy:
+        chart(day, [('occupancy_persons', 'People present', TEAL, 'solid', 'hv')],
+              'Occupancy (people)', cursor=cursor)
+        booked = day[day.booked == 1]
+        st.caption(f'{len(booked)} booked 15-minute slots on the selected day.')
+    with st.expander('Joined records and CSV'):
+        exported = day.assign(data_source='simulated')
+        st.dataframe(exported, width='stretch', hide_index=True)
+        st.download_button('Download selected room and day', exported.to_csv(index=False),
+                           file_name=f'{room_id}_{cursor:%Y-%m-%d}.csv', mime='text/csv')
+
+
+def recommendations(current, day, cursor, room_id):
+    st.subheader(f'Recommendations · {current["name"]}')
+    future = records(cursor + pd.Timedelta(minutes=15), cursor + pd.Timedelta(minutes=75), room_id)
+    action, reason = advise(current, future)
+    base, scenario, saving, old, new = compare_day(day)
+    with st.container(border=True):
+        st.markdown(f'### {action}')
+        st.write(reason)
+        st.caption('Advisory only · Facilities staff review any change.')
+    if old is not None and new is not None and new < old:
+        st.warning('The simulated policy reduced occupied time within the demo band. '
+                   'Review comfort before considering the policy.')
+    a, b, c = st.columns(3)
+    a.metric('Fixed schedule', amount(base, '.2f', ' kWh'))
+    b.metric('Occupancy-aware policy', amount(scenario, '.2f', ' kWh'))
+    c.metric('Cooling energy change', amount(-saving if saving is not None else None, '+.1f', '%'))
+    if old is None or new is None:
+        st.caption('Occupied comfort comparison unavailable for this day.')
+    else:
+        st.caption(f'Occupied intervals within 23–26 °C · Fixed {old:.1f}% · Occupancy-aware {new:.1f}%')
+    st.caption('Daily comparison uses identical simulated weather and headcounts for both policies. '
+               'The temperature band is a screening proxy.')
+    chart(day, [('energy_kwh', 'Fixed schedule', BLUE, 'solid', 'linear'),
+                ('scenario_kwh', 'Occupancy-aware', TEAL, 'dash', 'linear')],
+          'Cooling energy (kWh per 15 min)', cursor=cursor)
+    with st.expander('Decision history'):
+        history = day.loc[day.timestamp <= cursor, ['timestamp', 'booked', 'occupancy_persons', 'decision']]
+        st.dataframe(history.tail(12).iloc[::-1], width='stretch', hide_index=True)
+    with st.expander('Forecast evaluation'):
+        model = forecast_model()
+        st.write('Validation MAE (kWh)', model.validation_mae)
+        st.dataframe(pd.DataFrame(model.metrics).T.round(3), width='stretch')
+        st.caption(f'Test starts {TEST:%d %b %Y}. MAPE uses {model.positive_targets:,} positive targets. '
+                   'Forecast errors describe simulated energy only.')
+
+
+def main():
+    st.session_state.setdefault('screen', 'Room overview')
+    st.session_state.setdefault('room', 'R01')
+    st.title('Campus Energy & Comfort')
+    st.caption('AUM · Digital twin prototype · Simulated data · Kuwait time')
+    with st.sidebar:
+        st.header('Explore the campus')
+        page = st.radio('Screen', ['Room overview', 'Room detail', 'Recommendations'], key='screen')
+        room_id = st.selectbox('Room', ['R01', 'R02', 'R03'], key='room',
+                               format_func={'R01': 'Room A · R01', 'R02': 'Room B · R02',
+                                            'R03': 'Lab A · R03'}.get)
+        date = st.date_input('Date', value=TEST.date() + pd.Timedelta(days=2), min_value=START.date(),
+                             max_value=(END - pd.Timedelta(days=1)).date(), format='DD/MM/YYYY')
+        slots = pd.date_range(local_time(date), periods=96, freq='15min')
+        slot = st.select_slider('Time in Kuwait', list(range(96)), value=45,
+                                format_func=lambda i: slots[i].strftime('%H:%M'))
+    cursor = slots[slot]
+    st.caption(f'{cursor:%A, %d %b %Y · %H:%M} AST')
+    day = records(slots[0], slots[0] + pd.Timedelta(days=1), None if page == 'Room overview' else room_id)
+    snapshot = day.loc[day.timestamp == cursor]
+    if snapshot.empty:
+        st.warning('No telemetry is available at this time.')
+        return
+    if page == 'Room overview':
+        overview(snapshot, day)
+    elif page == 'Room detail':
+        detail(snapshot.iloc[0], day, cursor, room_id)
+    else:
+        recommendations(snapshot.iloc[0], day, cursor, room_id)
+
+
+if __name__ == '__main__':
+    main()
