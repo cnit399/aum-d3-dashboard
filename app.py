@@ -121,21 +121,26 @@ def overview(snapshot, day):
         with panel.container(border=True):
             st.caption(row.room_id)
             st.subheader(row['name'])
-            st.metric('Indoor temperature', amount(row.temperature_c, '.1f', ' °C'))
-            status = comfort_status(row.temperature_c, row.occupancy_persons)
-            st.write(f'**{status}**')
-            occupancy = amount(row.occupancy_persons, '.0f', f' / {row.capacity} people')
-            st.caption(f'Stored occupancy {occupancy} · {row.humidity_pct:.1f}% RH')
             key, settings = scenario_settings(row)
-            setpoint_buttons(row['name'], key, settings['setpoint'])
-            occupancy_slider(row, key, settings)
             try:
                 steps = scenario_steps(row, settings)
             except ValueError as error:
+                steps = None
+                st.metric('Simulated temperature after 1 hour', 'Unavailable')
                 st.caption(str(error))
             else:
-                st.caption(f'**Simulated next hour** · {steps.iloc[-1].scenario_temp_c:.1f} °C final '
-                           f'· {steps.scenario_kwh.sum():.2f} kWh')
+                temperature = steps.iloc[-1].scenario_temp_c
+                st.metric('Simulated temperature after 1 hour', amount(temperature, '.1f', ' °C'))
+                status = comfort_status(temperature, settings['occupancy'])
+                st.write(f'**{status}**')
+
+            starting_temperature = amount(row.temperature_c, '.1f', ' °C')
+            stored_occupancy = amount(row.occupancy_persons, '.0f', f' / {row.capacity} people')
+            st.caption(f'Starts at {starting_temperature} · Stored occupancy {stored_occupancy} · {row.humidity_pct:.1f}% RH')
+            setpoint_buttons(row['name'], key, settings['setpoint'])
+            occupancy_slider(row, key, settings)
+            if steps is not None:
+                st.caption(f'**Simulated next hour** · {steps.scenario_kwh.sum():.2f} kWh')
                 st.caption(f'First interval · {steps.iloc[0].scenario_kw:.2f} kW')
             st.button(f'Open {row["name"]}', key=f'open_{row.room_id}', on_click=go_to,
                       args=('Room detail', row.room_id), width='stretch')
